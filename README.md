@@ -15,20 +15,26 @@ Keep app/debug.keystore in the repo so new builds install over old ones.
 4. Watch progress. When everyone has confirmed, the clocks are re-synced and the start is set 10 s ahead.
    "Stop / cancel playback" stops it on all phones.
 
-## How it works
-- Links: Nearby Connections (P2P_CLUSTER), group ids, no loops (same as Multilinked), so the group is a tree.
-- File: Payload.fromFile, store-and-forward. Each phone checks the SHA-256 before passing it on.
-- Confirmations: each phone sends ACK to its parent after it AND everything below it has the file.
-  The sender knows who confirmed (names are listed in the log). If a link drops, that branch is skipped.
-  "Start without waiting" skips branches that have not confirmed yet.
-- Clock sync: every link runs PING/PONG bursts (NTP style, smallest round trip wins) every 3 s.
-  START carries the play time; each hop converts it into the next phone's clock. No shared clock needed.
-- Playback: the player is prepared in advance, the app waits until the exact time and starts it.
-  A phone that gets START late skips into the song at the right position.
+## How it works (v0.2: streaming)
+- Links: Nearby Connections (P2P_CLUSTER), group ids, no loops, so the group is a tree.
+- The file is cut into 28 KB packets and streamed. Every phone passes each packet on to its other
+  neighbours the moment it arrives (cut-through relay), so phones far from the sender get it too,
+  without waiting for the whole file at each hop.
+- Packets are written into one growing file by position, so they always join up in the right order.
+- The player (MediaPlayer with a custom data source) reads that growing file. If playback catches up
+  with the data, it waits instead of stopping, then carries on.
+- First part: min(10% of the file, 1 MB). When a phone and everything behind it have this first part,
+  it confirms (ACK) up the tree. When the sender has all confirmations it re-syncs clocks and sets the
+  start 10 s ahead. The rest keeps streaming the whole time.
+- A phone that has the whole file checks its SHA-256 and shows a warning if it is damaged.
+- Clock sync: PING/PONG bursts on every link (smallest round trip wins), START time is converted hop by hop.
+- "Start without waiting" skips branches that have not confirmed. They join late if the START reaches them.
 
-## Known limits (v0.1)
-- Typical sync error is tens of ms; different phone speakers add their own delay (20-200 ms) that is not corrected yet.
-- Each hop receives the whole file before passing it on, so deep chains take longer.
-- Only one file at a time. Not compiled in this environment: first build may need small fixes.
-- Large files over P2P_CLUSTER may be slow. Test with a small file first. Limit is 100 MB.
-"# syncplay" 
+## Known limits
+- The link must be faster than the audio bitrate (about 16-40 KB/s for MP3), counted across every hop.
+- m4a/MP4 files whose index is at the END of the file cannot start until everything has arrived. MP3, OGG, FLAC, WAV and most AAC work.
+- Packets are fixed size, not 2-second slices (cutting audio by time needs a decoder for each format).
+  They are added to one file, so there are no gaps from the splitting itself.
+- If a link drops mid-stream, phones behind it only keep the part that arrived.
+- Typical sync error is tens of ms; speaker delay differences (20-200 ms) are not corrected yet.
+- One file at a time. Limit 100 MB.

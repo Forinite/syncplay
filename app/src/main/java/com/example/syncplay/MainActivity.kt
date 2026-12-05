@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
+import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -41,8 +42,9 @@ import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import java.io.File
-import java.io.FileInputStream
-import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.util.BitSet
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,6 +52,9 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToLong
 import kotlin.random.Random
+
+private const val CHUNK = 28 * 1024      // bytes of audio per packet (Nearby allows up to 32 KB)
+private const val WINDOW = 4             // packets in flight per link
 
 /**
  * SyncPlay: one phone in a group sends an audio file; every phone gets it, confirms, and then
@@ -114,31 +119,43 @@ class MainActivity : Activity() {
     private fun nowMs(): Long = SystemClock.elapsedRealtime()
 
     // ---------- transfers ----------
+    private class Out(val ep: String) { var next = 0; var inflight = 0; var sentBytes = 0L; var lastAct = 0L }
+
     private class Xfer(
         val id: String, val name: String, val size: Long, val sha: String,
-        val originId: String, val originName: String, val parent: String?
+        val originId: String, val originName: String, val parent: String?, val prefix: Long
     ) {
+        val nChunks = ((size + CHUNK - 1) / CHUNK).toInt()
         var file: File? = null
-        var have = false
+        var writer: RandomAccessFile? = null
+        var reader: RandomAccessFile? = null
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN") val lock = Object()
+        val got = BitSet()
+        var contigIdx = 0            // chunks 0 until contigIdx have all arrived
+        var contig = 0L              // bytes from the start that are ready to play
+        var closed = false
+        var cancelled = false
+        var complete = false
+        var note = ""
+        var have = false             // the first part (prefix) has arrived
         var finished = false
         var state = ""
-        var recvBytes = 0L
         var ackSent = false
         var startId: String? = null
+        var startPending = false
         var playAt = 0L
         var player: MediaPlayer? = null
+        var preparing = false
         var fire: Runnable? = null
         var confirmed = ArrayList<String>()
         val children = HashSet<String>()
         val acked = HashMap<String, String>()                // child endpoint -> "id:name,id:name"
-        val sent = HashMap<String, Long>()                   // child endpoint -> bytes sent
+        val outs = HashMap<String, Out>()
     }
     private val xfers = HashMap<String, Xfer>()
     private var current: Xfer? = null
     private val sendingPayloads = HashMap<Long, Pair<String, String>>()   // payloadId -> (fileId, endpoint)
-    private val incoming = HashMap<Long, Payload>()
-    private val payloadMeta = HashMap<Long, String>()        // payloadId -> fileId
-    private val donePayloads = HashSet<Long>()
+    private val orphans = HashMap<String, ArrayList<ByteArray>>()         // chunks that arrived before their META
     private val seenStops = HashSet<String>()
 
     private val tick = object : Runnable {
@@ -146,6 +163,8 @@ class MainActivity : Activity() {
             if (!running) return
             for (ep in neighbors.keys.toList()) syncLink(ep)
             clearStalePending()
+            for (x in xfers.values.toList()) for (o in x.outs.values.toList())
+                if (o.inflight > 0 && nowMs() - o.lastAct > 5000) { o.inflight = 0; pump(x, o) }
             handler.postDelayed(this, 3000)
         }
     }
@@ -255,9 +274,10 @@ class MainActivity : Activity() {
         sb.append("${x.name} (${x.size / 1024} KB)\nFrom: ${x.originName}\n")
         sb.append("Status: ${x.state}\n")
         if (x.parent == null) {
-            for (ep in x.children) sb.append("  → ${lab(ep)}: ${pct(x.sent[ep] ?: 0L, x.size)}%${if (x.acked.containsKey(ep)) "  confirmed" else ""}\n")
+            for (o in x.outs.values) sb.append("  → ${lab(o.ep)}: sent ${pct(o.sentBytes, x.size)}%${if (x.acked.containsKey(o.ep)) "  start confirmed" else ""}\n")
             if (x.ackSent) sb.append("${x.confirmed.size} phone(s) confirmed (including this one)\n")
-        } else if (!x.have) sb.append("Receiving: ${pct(x.recvBytes, x.size)}%\n")
+        } else sb.append("Received ${pct(x.contig, x.size)}%${if (x.have) "  (enough to play)" else ""}\n")
+        if (x.note.isNotEmpty()) sb.append(x.note + "\n")
         if (x.playAt > 0 && !x.finished) {
             val left = x.playAt - nowMs()
             sb.append(if (left > 0) "Plays in %.1f s".format(left / 1000.0) else "Playing")
@@ -334,8 +354,8 @@ class MainActivity : Activity() {
         client.stopAllEndpoints()
         neighbors.clear(); idOf.clear(); pending.clear(); pendingSince.clear()
         groupAtConnect.clear(); loopLinks.clear(); offsetMs.clear(); rttMs.clear(); bursts.clear()
-        sendingPayloads.clear(); incoming.clear(); payloadMeta.clear(); donePayloads.clear()
-        xfers.values.forEach { it.file?.delete() }
+        sendingPayloads.clear(); orphans.clear()
+        xfers.values.forEach { releaseX(it) }
         xfers.clear(); current = null
         groupId = myId
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -454,8 +474,11 @@ class MainActivity : Activity() {
             if (name != null) {
                 log("link with $lab dropped (${neighbors.size} link(s) left)")
                 for (x in xfers.values.toList()) {
-                    if (x.children.remove(endpointId)) { log("  ${x.name}: lost a branch, continuing without it"); checkAck(x) }
-                    if (x.parent == endpointId && !x.have && !x.finished) { x.state = "aborted: lost the phone sending the file"; x.finished = true }
+                    if (x.children.remove(endpointId)) { x.outs.remove(endpointId); log("  ${x.name}: lost a branch, continuing without it"); checkAck(x) }
+                    if (x.parent == endpointId && !x.complete && !x.finished) {
+                        if (!x.have) { x.state = "aborted: lost the phone sending the file"; x.finished = true }
+                        else x.note = "Lost the link to the sender: only part of the audio arrived"
+                    }
                 }
                 if (!loopLinks.remove(endpointId)) setGroup("$myId${Random.nextInt(256).toString(16)}", "link dropped", null)
             }
@@ -488,34 +511,19 @@ class MainActivity : Activity() {
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             val arrival = SystemClock.elapsedRealtimeNanos()
-            when (payload.type) {
-                Payload.Type.BYTES -> { val b = payload.asBytes() ?: return; dispatch(endpointId, String(b), arrival) }
-                Payload.Type.FILE -> incoming[payload.id] = payload
-            }
+            if (payload.type != Payload.Type.BYTES) return
+            val b = payload.asBytes() ?: return
+            if (b.isNotEmpty() && b[0] == 0.toByte()) handleChunk(endpointId, b) else dispatch(endpointId, String(b), arrival)
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, u: PayloadTransferUpdate) {
-            val pid = u.payloadId
-            val out = sendingPayloads[pid]
-            if (out != null) {
-                val x = xfers[out.first]
-                x?.sent?.put(out.second, u.bytesTransferred)
-                if (u.status == PayloadTransferUpdate.Status.SUCCESS) sendingPayloads.remove(pid)
-                else if (u.status == PayloadTransferUpdate.Status.FAILURE || u.status == PayloadTransferUpdate.Status.CANCELED) {
-                    sendingPayloads.remove(pid)
-                    if (x != null) { log("sending ${x.name} to ${lab(out.second)} FAILED"); x.children.remove(out.second); checkAck(x) }
-                }
-                return
-            }
-            if (incoming.containsKey(pid)) {
-                payloadMeta[pid]?.let { xfers[it]?.recvBytes = u.bytesTransferred }
-                if (u.status == PayloadTransferUpdate.Status.SUCCESS) { donePayloads.add(pid); tryFinishReceive(pid) }
-                else if (u.status == PayloadTransferUpdate.Status.FAILURE || u.status == PayloadTransferUpdate.Status.CANCELED) {
-                    incoming.remove(pid)
-                    val x = payloadMeta[pid]?.let { xfers[it] }
-                    if (x != null) failReceive(x, "transfer failed")
-                }
-            }
+            if (u.status == PayloadTransferUpdate.Status.IN_PROGRESS) return
+            val info = sendingPayloads.remove(u.payloadId) ?: return
+            val x = xfers[info.first] ?: return
+            val out = x.outs[info.second] ?: return
+            out.lastAct = nowMs()
+            if (u.status == PayloadTransferUpdate.Status.SUCCESS) { out.inflight = maxOf(0, out.inflight - 1); pump(x, out) }
+            else { log("sending to ${lab(info.second)} FAILED, dropping that branch"); x.children.remove(info.second); x.outs.remove(info.second); checkAck(x) }
         }
     }
 
@@ -567,9 +575,8 @@ class MainActivity : Activity() {
     private fun toNeighbourClock(ep: String, tLocal: Long): Long = tLocal + (offsetMs[ep] ?: 0.0).roundToLong()
 
     // =====================================================================================
-    // Sending a file (origin) and relaying it
+    // Streaming the file (sender and relays)
     // =====================================================================================
-
     private fun pickAudio() {
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*" }
         startActivityForResult(i, 7)
@@ -582,8 +589,11 @@ class MainActivity : Activity() {
         if (requestCode == 7 && resultCode == RESULT_OK && uri != null) originate(uri)
     }
 
+    // 10% of the file or 1 MB, whichever is smaller (but at least one packet)
+    private fun prefixFor(size: Long): Long = maxOf(minOf(CHUNK.toLong(), size), minOf((size + 9) / 10, 1_048_576L))
+
     private fun originate(uri: Uri) {
-        state("Reading the file...")
+        Toast.makeText(this, "Reading the file...", Toast.LENGTH_SHORT).show()
         Thread {
             val id = UUID.randomUUID().toString().take(8)
             val dest = File(cacheDir, "f_$id")
@@ -605,94 +615,137 @@ class MainActivity : Activity() {
             } catch (e: Exception) { err = "Cannot use this file: ${e.message}" }
             runOnUiThread {
                 if (err != null) { dest.delete(); Toast.makeText(this, err, Toast.LENGTH_LONG).show(); log(err!!); refreshUi(); return@runOnUiThread }
-                beginOrigin(Xfer(id, clean(name), dest.length(), sha, myId, myName, null).also { it.file = dest })
+                beginOrigin(Xfer(id, clean(name), dest.length(), sha, myId, myName, null, prefixFor(dest.length())).also { it.file = dest })
             }
         }.start()
     }
-
-    private fun state(s: String) { current?.state = s }
 
     private fun beginOrigin(x: Xfer) {
         if (neighbors.isEmpty()) { Toast.makeText(this, "No linked phones", Toast.LENGTH_SHORT).show(); x.file?.delete(); return }
         cleanupOld()
+        x.reader = RandomAccessFile(x.file, "r")
+        x.have = true; x.complete = true
+        x.contigIdx = x.nChunks; x.contig = x.size; x.got.set(0, x.nChunks)
+        x.state = "Streaming to everyone, waiting for the start to be confirmed"
         xfers[x.id] = x; current = x
-        x.have = true
-        x.state = "Sending to everyone, waiting for confirmations"
-        log("ORIGIN ${x.name} ${x.size} bytes sha ${x.sha.take(8)}")
+        log("ORIGIN ${x.name} ${x.size} bytes, first part ${x.prefix} bytes, ${x.nChunks} packets, sha ${x.sha.take(8)}")
         preparePlayer(x)
-        forwardFile(x)
+        startChildren(x)
         checkAck(x)
         refreshUi()
     }
 
-    private fun forwardFile(x: Xfer) {
-        val f = x.file ?: return
+    /** Tell every neighbour except the parent about the file and start streaming to them. Used by the sender AND by relays. */
+    private fun startChildren(x: Xfer) {
         for (ep in neighbors.keys.toList()) {
             if (ep == x.parent) continue
-            try {
-                val p = Payload.fromFile(f)
-                x.children.add(ep)
-                send(ep, "META|${x.id}|${p.id}|${x.name}|${x.size}|${x.sha}|${x.originId}|${x.originName}")
-                sendingPayloads[p.id] = Pair(x.id, ep)
-                client.sendPayload(ep, p)
-            } catch (e: Exception) { x.children.remove(ep); log("cannot send to ${lab(ep)}: ${e.message}") }
+            x.children.add(ep)
+            val o = Out(ep)
+            x.outs[ep] = o
+            send(ep, "META|${x.id}|${x.name}|${x.size}|${x.sha}|${x.originId}|${x.originName}|${x.prefix}")
+            log("-> ${lab(ep)}: streaming ${x.name}")
+            pump(x, o)
         }
     }
 
+    private fun chunkLen(x: Xfer, idx: Int): Int = minOf(CHUNK.toLong(), x.size - idx.toLong() * CHUNK).toInt()
+
+    private fun readChunk(x: Xfer, idx: Int): ByteArray? {
+        val r = x.reader ?: return null
+        return try {
+            val len = chunkLen(x, idx)
+            val buf = ByteArray(13 + len)
+            buf[0] = 0
+            System.arraycopy(x.id.toByteArray(Charsets.US_ASCII), 0, buf, 1, 8)
+            ByteBuffer.wrap(buf, 9, 4).putInt(idx)
+            r.seek(idx.toLong() * CHUNK)
+            r.readFully(buf, 13, len)
+            buf
+        } catch (e: Exception) { log("read error: ${e.message}"); null }
+    }
+
+    /** Send the next packets to one neighbour, in order, as far as I already have them. */
+    private fun pump(x: Xfer, out: Out) {
+        if (x.cancelled) return
+        while (out.inflight < WINDOW && out.next < x.nChunks && synchronized(x.lock) { x.got.get(out.next) }) {
+            val data = readChunk(x, out.next) ?: return
+            val p = Payload.fromBytes(data)
+            sendingPayloads[p.id] = Pair(x.id, out.ep)
+            out.inflight++; out.next++; out.sentBytes += data.size - 13; out.lastAct = nowMs()
+            client.sendPayload(out.ep, p)
+        }
+    }
+
+    private fun pumpAll(x: Xfer) { for (o in x.outs.values.toList()) pump(x, o) }
+
     // =====================================================================================
-    // Receiving a file
+    // Receiving (and relaying at the same time)
     // =====================================================================================
 
     private fun handleMeta(from: String, p: List<String>) {
-        val id = p[1]
-        if (xfers.containsKey(id)) return
-        val x = Xfer(id, p[3], p[4].toLong(), p[5], p[6], p[7], from)
+        if (xfers.containsKey(p[1])) return
+        val x = Xfer(p[1], p[2], p[3].toLong(), p[4], p[5], p[6], from, p[7].toLong())
         cleanupOld()
-        xfers[id] = x; current = x
+        val f = File(cacheDir, "f_${x.id}")
+        try {
+            RandomAccessFile(f, "rw").use { it.setLength(x.size) }
+            x.file = f
+            x.writer = RandomAccessFile(f, "rw")
+            x.reader = RandomAccessFile(f, "r")
+        } catch (e: Exception) { log("cannot create the file: ${e.message}"); return }
+        xfers[x.id] = x; current = x
         x.state = "Receiving from ${lab(from)}"
-        payloadMeta[p[2].toLong()] = id
-        log("META ${x.name} ${x.size} bytes from ${lab(from)}")
-        tryFinishReceive(p[2].toLong())
+        log("META ${x.name} ${x.size} bytes from ${lab(from)}; relaying to my other links")
+        startChildren(x)                                   // relay right away, no waiting for the full file
+        orphans.remove(x.id)?.forEach { storeChunk(x, ByteBuffer.wrap(it, 9, 4).int, it) }
+        refreshUi()
     }
 
-    private fun tryFinishReceive(pid: Long) {
-        val fileId = payloadMeta[pid] ?: return
-        if (!donePayloads.contains(pid)) return
-        val payload = incoming.remove(pid) ?: return
-        val x = xfers[fileId] ?: return
-        x.state = "Checking the file"
+    private fun handleChunk(from: String, b: ByteArray) {
+        if (b.size < 14) return
+        val id = String(b, 1, 8, Charsets.US_ASCII)
+        val x = xfers[id]
+        if (x == null) { val l = orphans.getOrPut(id) { ArrayList() }; if (l.size < 300) l.add(b); return }
+        storeChunk(x, ByteBuffer.wrap(b, 9, 4).int, b)
+    }
+
+    private fun storeChunk(x: Xfer, idx: Int, b: ByteArray) {
+        val w = x.writer ?: return
+        if (idx < 0 || idx >= x.nChunks) return
+        if (synchronized(x.lock) { x.got.get(idx) }) return
+        val len = b.size - 13
+        if (len != chunkLen(x, idx)) { log("packet $idx has a wrong size, ignored"); return }
+        try { w.seek(idx.toLong() * CHUNK); w.write(b, 13, len) } catch (e: Exception) { log("write error: ${e.message}"); return }
+        synchronized(x.lock) {
+            x.got.set(idx)
+            while (x.contigIdx < x.nChunks && x.got.get(x.contigIdx)) x.contigIdx++
+            x.contig = minOf(x.size, x.contigIdx.toLong() * CHUNK)
+            x.lock.notifyAll()                             // wakes the player if it was waiting for data
+        }
+        if (!x.have && x.contig >= x.prefix) {
+            x.have = true
+            x.state = "Have the first part. Waiting for the start time"
+            log("FIRST PART received (${x.contig} bytes)")
+            preparePlayer(x)
+            checkAck(x)
+            if (x.startPending) schedulePlay(x, x.playAt)
+        }
+        pumpAll(x)
+        if (x.contigIdx == x.nChunks && !x.complete) onComplete(x)
+    }
+
+    private fun onComplete(x: Xfer) {
+        x.complete = true
+        try { x.writer?.close() } catch (_: Exception) {}
+        x.writer = null
+        log("FULL FILE received, checking it")
+        val f = x.file ?: return
         Thread {
-            val dest = File(cacheDir, "f_${x.id}")
-            var err: String? = null
-            try {
-                val pf = payload.asFile()!!
-                val uri = if (Build.VERSION.SDK_INT >= 29) pf.asUri() else null
-                val ins: InputStream = if (uri != null) contentResolver.openInputStream(uri)!! else FileInputStream(pf.asJavaFile()!!)
-                val md = MessageDigest.getInstance("SHA-256")
-                ins.use { i -> dest.outputStream().use { o ->
-                    val buf = ByteArray(65536)
-                    while (true) { val n = i.read(buf); if (n < 0) break; md.update(buf, 0, n); o.write(buf, 0, n) }
-                } }
-                if (md.digest().joinToString("") { "%02x".format(it) } != x.sha) err = "file is damaged (hash mismatch)"
-                try { if (uri != null) contentResolver.delete(uri, null, null) else pf.asJavaFile()?.delete() } catch (_: Exception) {}
-            } catch (e: Exception) { err = e.message ?: e.toString() }
-            runOnUiThread {
-                if (err != null) { dest.delete(); failReceive(x, err!!); return@runOnUiThread }
-                x.file = dest; x.have = true
-                x.state = "Have the file, waiting for the others"
-                log("RECEIVED ${x.name}, hash OK")
-                preparePlayer(x)
-                forwardFile(x)
-                checkAck(x)
-                refreshUi()
-            }
+            val md = MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { i -> val buf = ByteArray(65536); while (true) { val n = i.read(buf); if (n < 0) break; md.update(buf, 0, n) } }
+            val ok = md.digest().joinToString("") { "%02x".format(it) } == x.sha
+            runOnUiThread { x.note = if (ok) "Full file verified" else "WARNING: file damaged (hash mismatch)"; log(x.note); refreshUi() }
         }.start()
-    }
-
-    private fun failReceive(x: Xfer, why: String) {
-        log("receive of ${x.name} FAILED: $why")
-        x.state = "Failed: $why"; x.finished = true
-        x.parent?.let { if (neighbors.containsKey(it)) send(it, "FAIL|${x.id}") }
     }
 
     // =====================================================================================
@@ -710,10 +763,10 @@ class MainActivity : Activity() {
         val par = x.parent
         if (par != null) {
             if (neighbors.containsKey(par)) send(par, "ACK|${x.id}|${members.joinToString(",")}")
-            x.state = "Confirmed. Waiting for the start time"
+            x.state = "Confirmed. Waiting for the start time (rest of the audio keeps arriving)"
         } else {
-            x.state = "All ${x.confirmed.size} phone(s) have the file. Syncing clocks..."
-            log("ALL CONFIRMED: ${x.confirmed.joinToString { it.substringAfter(':') }}")
+            x.state = "All ${x.confirmed.size} phone(s) have the first part. Syncing clocks..."
+            log("FIRST PART CONFIRMED BY ALL: ${x.confirmed.joinToString { it.substringAfter(':') }}")
             for (ep in neighbors.keys.toList()) syncLink(ep)
             handler.postDelayed({ if (!x.finished) doStart(x) }, 1500)
         }
@@ -731,7 +784,6 @@ class MainActivity : Activity() {
     // =====================================================================================
     // Scheduled start
     // =====================================================================================
-
     private fun doStart(x: Xfer) {
         val sid = UUID.randomUUID().toString().take(6)
         val t = nowMs() + startDelayMs
@@ -751,25 +803,52 @@ class MainActivity : Activity() {
         x.startId = p[2]
         val t = p[3].toLong()                       // already in MY clock
         floodStart(x, p[2], t, from)                // pass on first, with no delay
-        if (x.have) schedulePlay(x, t) else { x.state = "Missed the start: file not received"; log("START but file not ready") }
+        if (x.have) schedulePlay(x, t) else { x.playAt = t; x.startPending = true; log("START arrived before my first part; will join late") }
+    }
+
+    /** Reads the growing file. Waits when playback catches up with the data that has arrived. */
+    private class StreamSource(val x: Xfer) : MediaDataSource() {
+        private val raf = RandomAccessFile(x.file, "r")
+        override fun getSize(): Long = x.size
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (position >= x.size) return -1
+            val deadline = SystemClock.elapsedRealtime() + 30_000
+            return synchronized(x.lock) {
+                while (x.contig <= position && !x.closed) {
+                    val left = deadline - SystemClock.elapsedRealtime()
+                    if (left <= 0) return -1
+                    x.lock.wait(left)
+                }
+                if (x.closed) return -1
+                val n = minOf(size.toLong(), x.contig - position).toInt()
+                raf.seek(position)
+                raf.read(buffer, offset, n)
+            }
+        }
+        override fun close() { try { raf.close() } catch (_: Exception) {} }
     }
 
     private fun preparePlayer(x: Xfer) {
-        val f = x.file ?: return
+        if (x.player != null || x.preparing) return
+        x.preparing = true
         Thread {
             try {
+                val src = StreamSource(x)
                 val mp = MediaPlayer().apply {
                     setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    setDataSource(f.path); prepare()
+                    setOnErrorListener { _, what, extra -> runOnUiThread { log("player error $what/$extra") }; true }
+                    setDataSource(src)
+                    prepare()
                 }
-                runOnUiThread { if (x.finished) mp.release() else x.player = mp }
-            } catch (e: Exception) { runOnUiThread { log("cannot prepare player: ${e.message}") } }
+                runOnUiThread { x.preparing = false; if (x.finished || x.closed) mp.release() else { x.player = mp; log("player ready") } }
+            } catch (e: Exception) { runOnUiThread { x.preparing = false; log("cannot prepare player: ${e.message}") } }
         }.start()
     }
 
     private fun schedulePlay(x: Xfer, t: Long) {
         x.playAt = t
+        x.startPending = false
         x.state = "Scheduled"
         x.fire?.let { handler.removeCallbacks(it) }
         val r = Runnable { fire(x) }
@@ -782,18 +861,16 @@ class MainActivity : Activity() {
         if (x.finished) return
         val remaining = x.playAt - nowMs()
         if (remaining > 40) { handler.postDelayed({ fire(x) }, remaining - 40); return }   // timer woke early
-        val mp = x.player ?: run {
-            try { MediaPlayer().apply { setDataSource(x.file!!.path); prepare() }.also { x.player = it } }
-            catch (e: Exception) { log("cannot play: ${e.message}"); return }
-        }
+        val mp = x.player
+        if (mp == null) { preparePlayer(x); handler.postDelayed({ fire(x) }, 100); return }  // not ready yet: join as soon as it is
         val targetNs = x.playAt * 1_000_000L
         while (SystemClock.elapsedRealtimeNanos() < targetNs) { /* spin the last few ms */ }
         val late = nowMs() - x.playAt
-        if (late > 50 && late < mp.duration) mp.seekTo(late.toInt())      // joined late: skip into the song
+        if (late > 50 && mp.duration > 0 && late < mp.duration) mp.seekTo(late.toInt())      // joined late: skip into the song
         mp.setOnCompletionListener { x.state = "Finished"; x.finished = true; log("finished"); refreshUi() }
         mp.start()
         x.state = "Playing"
-        log("PLAY started ${late} ms after the planned time")
+        log("PLAY started $late ms after the planned time")
     }
 
     // =====================================================================================
@@ -818,6 +895,9 @@ class MainActivity : Activity() {
 
     private fun stopLocal(x: Xfer, why: String) {
         x.fire?.let { handler.removeCallbacks(it) }
+        x.cancelled = true
+        x.closed = true
+        synchronized(x.lock) { x.lock.notifyAll() }          // frees a player that is waiting for data
         x.player?.let { try { if (it.isPlaying) it.stop() } catch (_: Exception) {}; it.release() }
         x.player = null
         if (!x.finished) log("STOP ${x.name}: $why")
@@ -825,8 +905,20 @@ class MainActivity : Activity() {
         x.state = "Stopped"
     }
 
+    private fun releaseX(x: Xfer) {
+        x.fire?.let { handler.removeCallbacks(it) }
+        x.cancelled = true; x.closed = true
+        synchronized(x.lock) { x.lock.notifyAll() }
+        x.player?.let { try { it.release() } catch (_: Exception) {} }
+        x.player = null
+        try { x.writer?.close() } catch (_: Exception) {}
+        try { x.reader?.close() } catch (_: Exception) {}
+        x.writer = null; x.reader = null
+        x.file?.delete()
+    }
+
     private fun cleanupOld() {
-        for (x in xfers.values.filter { it.finished }) { x.file?.delete(); x.player?.release(); x.player = null }
+        for (x in xfers.values.filter { it.finished }) releaseX(x)
         xfers.entries.removeIf { it.value.finished }
     }
 }
