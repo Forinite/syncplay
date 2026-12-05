@@ -15,26 +15,27 @@ Keep app/debug.keystore in the repo so new builds install over old ones.
 4. Watch progress. When everyone has confirmed, the clocks are re-synced and the start is set 10 s ahead.
    "Stop / cancel playback" stops it on all phones.
 
-## How it works (v0.2: streaming)
-- Links: Nearby Connections (P2P_CLUSTER), group ids, no loops, so the group is a tree.
-- The file is cut into 28 KB packets and streamed. Every phone passes each packet on to its other
-  neighbours the moment it arrives (cut-through relay), so phones far from the sender get it too,
-  without waiting for the whole file at each hop.
-- Packets are written into one growing file by position, so they always join up in the right order.
-- The player (MediaPlayer with a custom data source) reads that growing file. If playback catches up
-  with the data, it waits instead of stopping, then carries on.
-- First part: min(10% of the file, 1 MB). When a phone and everything behind it have this first part,
-  it confirms (ACK) up the tree. When the sender has all confirmations it re-syncs clocks and sets the
-  start 10 s ahead. The rest keeps streaming the whole time.
-- A phone that has the whole file checks its SHA-256 and shows a warning if it is damaged.
-- Clock sync: PING/PONG bursts on every link (smallest round trip wins), START time is converted hop by hop.
-- "Start without waiting" skips branches that have not confirmed. They join late if the START reaches them.
+## How it works (v0.3: paused streaming + quiet sync)
+1. Links: Nearby Connections (P2P_CLUSTER), group ids, no loops, so the group is a tree.
+2. First part: the sender streams only the first part of the file: 10% or 1 MB (whichever is smaller),
+   but never less than about 20 s of audio, because the player reads ahead while streaming is paused.
+   Every phone relays packets to its other neighbours the moment they arrive.
+3. Pause: the sender stops sending audio. Each phone confirms (ACK) up the tree when it and everything
+   behind it has the first part.
+4. Quiet sync: when all have confirmed, the sender floods SYNC. Every phone measures its clock offset to
+   every neighbour (10 pings, nothing else on the links), then reports SYNCED up the tree.
+5. Start: when all are SYNCED, the sender sets the start time 10 s ahead and floods START. Each hop converts
+   the time into the next phone's clock.
+6. Play: the player was prepared in advance; each phone starts it at the exact moment.
+   Streaming stays paused until 5 s after playback has started, then the rest flows. Packets are written
+   into one growing file, and the player waits (never stops) if it catches up with the data.
+7. The log shows "PLAY started X ms after the planned time" and, 2 s later, "CHECK 2 s in: player position
+   vs expected". Compare those lines across phones to see any remaining offset.
 
 ## Known limits
-- The link must be faster than the audio bitrate (about 16-40 KB/s for MP3), counted across every hop.
-- m4a/MP4 files whose index is at the END of the file cannot start until everything has arrived. MP3, OGG, FLAC, WAV and most AAC work.
-- Packets are fixed size, not 2-second slices (cutting audio by time needs a decoder for each format).
-  They are added to one file, so there are no gaps from the splitting itself.
+- The link must be faster than the audio bitrate after streaming resumes.
+- m4a/MP4 files whose index is at the END cannot start until everything has arrived.
+- Fixed-size packets, not 2-second slices; they join into one file, so no gaps from the splitting.
 - If a link drops mid-stream, phones behind it only keep the part that arrived.
-- Typical sync error is tens of ms; speaker delay differences (20-200 ms) are not corrected yet.
+- Speaker delay differences between phone models (20-200 ms) are not corrected yet.
 - One file at a time. Limit 100 MB.

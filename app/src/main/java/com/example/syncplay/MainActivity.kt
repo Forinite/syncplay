@@ -112,7 +112,7 @@ class MainActivity : Activity() {
     // ---------- clocks ----------
     private val offsetMs = HashMap<String, Double>()         // neighbour clock minus my clock
     private val rttMs = HashMap<String, Double>()
-    private class Burst(val k: Int) { var bestRtt = Double.MAX_VALUE; var bestOff = 0.0 }
+    private class Burst(val k: Int, val force: Boolean) { var bestRtt = Double.MAX_VALUE; var bestOff = 0.0 }
     private val bursts = HashMap<String, Burst>()
     private var burstCounter = 0
 
@@ -143,6 +143,12 @@ class MainActivity : Activity() {
         var ackSent = false
         var startId: String? = null
         var startPending = false
+        var sendLimit = Int.MAX_VALUE          // sender: only packets below this index may be sent (pause after the first part)
+        var syncSid: String? = null
+        var syncDone = false                   // my own clock measurements are finished
+        var syncReported = false
+        val syncKids = HashSet<String>()
+        val syncedFrom = HashSet<String>()
         var playAt = 0L
         var player: MediaPlayer? = null
         var preparing = false
@@ -161,7 +167,8 @@ class MainActivity : Activity() {
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
-            for (ep in neighbors.keys.toList()) syncLink(ep)
+            val busy = current?.let { x -> !x.finished && (!x.complete || x.outs.values.any { o -> o.next < x.nChunks }) } ?: false
+            if (!busy) for (ep in neighbors.keys.toList()) syncLink(ep)
             clearStalePending()
             for (x in xfers.values.toList()) for (o in x.outs.values.toList())
                 if (o.inflight > 0 && nowMs() - o.lastAct > 5000) { o.inflight = 0; pump(x, o) }
@@ -474,6 +481,7 @@ class MainActivity : Activity() {
             if (name != null) {
                 log("link with $lab dropped (${neighbors.size} link(s) left)")
                 for (x in xfers.values.toList()) {
+                    if (x.syncKids.remove(endpointId)) checkSynced(x)
                     if (x.children.remove(endpointId)) { x.outs.remove(endpointId); log("  ${x.name}: lost a branch, continuing without it"); checkAck(x) }
                     if (x.parent == endpointId && !x.complete && !x.finished) {
                         if (!x.have) { x.state = "aborted: lost the phone sending the file"; x.finished = true }
@@ -538,6 +546,8 @@ class MainActivity : Activity() {
                 "META" -> handleMeta(ep, p)
                 "ACK" -> { val x = xfers[p[1]] ?: return; x.acked[ep] = p.getOrElse(2) { "" }; checkAck(x) }
                 "FAIL" -> { val x = xfers[p[1]] ?: return; log("${lab(ep)} could not use the file"); x.children.remove(ep); checkAck(x) }
+                "SYNC" -> handleSync(ep, p)
+                "SYNCED" -> { val x = xfers[p[1]] ?: return; if (x.syncSid == p[2]) { x.syncedFrom.add(ep); checkSynced(x) } }
                 "START" -> handleStart(ep, p)
                 "STOP" -> handleStop(ep, p)
             }
@@ -550,12 +560,15 @@ class MainActivity : Activity() {
     // Clock sync (NTP style, per link)
     // =====================================================================================
 
-    private fun syncLink(ep: String) {
-        val b = Burst(++burstCounter)
+    /** force = a careful measurement on a quiet link (10 pings, always trusted). Otherwise a light check (6 pings). */
+    private fun syncLink(ep: String, force: Boolean = false) {
+        val b = Burst(++burstCounter, force)
         bursts[ep] = b
-        for (i in 0 until 6) handler.postDelayed({
+        val count = if (force) 10 else 6
+        val gap = if (force) 100L else 120L
+        for (i in 0 until count) handler.postDelayed({
             if (neighbors.containsKey(ep) && bursts[ep] === b) send(ep, "PING|${b.k}|${SystemClock.elapsedRealtimeNanos()}")
-        }, i * 120L)
+        }, i * gap)
     }
 
     private fun handlePong(ep: String, p: List<String>) {
@@ -568,7 +581,7 @@ class MainActivity : Activity() {
         if (rtt < b.bestRtt) {
             b.bestRtt = rtt; b.bestOff = off
             val prev = rttMs[ep]
-            if (prev == null || rtt <= prev * 2 + 20) { offsetMs[ep] = off; rttMs[ep] = rtt }   // ignore bursts made during heavy traffic
+            if (b.force || prev == null || rtt <= prev * 2 + 20) { offsetMs[ep] = off; rttMs[ep] = rtt }   // ignore bursts made during heavy traffic
         }
     }
 
@@ -590,7 +603,11 @@ class MainActivity : Activity() {
     }
 
     // 10% of the file or 1 MB, whichever is smaller (but at least one packet)
-    private fun prefixFor(size: Long): Long = maxOf(minOf(CHUNK.toLong(), size), minOf((size + 9) / 10, 1_048_576L))
+    private fun prefixFor(size: Long, durMs: Long): Long {
+        val rule = minOf((size + 9) / 10, 1_048_576L)
+        val floor = if (durMs > 0) minOf(size * 20_000L / durMs, 4L * 1024 * 1024) else 0L   // about 20 s of audio
+        return minOf(size, maxOf(minOf(CHUNK.toLong(), size), rule, floor))
+    }
 
     private fun originate(uri: Uri) {
         Toast.makeText(this, "Reading the file...", Toast.LENGTH_SHORT).show()
@@ -600,6 +617,7 @@ class MainActivity : Activity() {
             var name = "audio"
             var err: String? = null
             var sha = ""
+            var dur = 0L
             try {
                 contentResolver.query(uri, null, null, null, null)?.use { c ->
                     if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = c.getString(i) }
@@ -611,11 +629,11 @@ class MainActivity : Activity() {
                 } }
                 sha = md.digest().joinToString("") { "%02x".format(it) }
                 if (dest.length() > maxFileBytes) err = "File is too big (limit ${maxFileBytes / 1024 / 1024} MB)"
-                else MediaPlayer().apply { setDataSource(dest.path); prepare(); release() }   // fails if it is not playable audio
+                else MediaPlayer().apply { setDataSource(dest.path); prepare(); dur = duration.toLong(); release() }   // fails if it is not playable audio
             } catch (e: Exception) { err = "Cannot use this file: ${e.message}" }
             runOnUiThread {
                 if (err != null) { dest.delete(); Toast.makeText(this, err, Toast.LENGTH_LONG).show(); log(err!!); refreshUi(); return@runOnUiThread }
-                beginOrigin(Xfer(id, clean(name), dest.length(), sha, myId, myName, null, prefixFor(dest.length())).also { it.file = dest })
+                beginOrigin(Xfer(id, clean(name), dest.length(), sha, myId, myName, null, prefixFor(dest.length(), dur)).also { it.file = dest })
             }
         }.start()
     }
@@ -626,7 +644,8 @@ class MainActivity : Activity() {
         x.reader = RandomAccessFile(x.file, "r")
         x.have = true; x.complete = true
         x.contigIdx = x.nChunks; x.contig = x.size; x.got.set(0, x.nChunks)
-        x.state = "Streaming to everyone, waiting for the start to be confirmed"
+        x.sendLimit = ((x.prefix + CHUNK - 1) / CHUNK).toInt()      // send only the first part for now
+        x.state = "Sending the first part to everyone (then streaming pauses until playback starts)"
         xfers[x.id] = x; current = x
         log("ORIGIN ${x.name} ${x.size} bytes, first part ${x.prefix} bytes, ${x.nChunks} packets, sha ${x.sha.take(8)}")
         preparePlayer(x)
@@ -667,7 +686,7 @@ class MainActivity : Activity() {
     /** Send the next packets to one neighbour, in order, as far as I already have them. */
     private fun pump(x: Xfer, out: Out) {
         if (x.cancelled) return
-        while (out.inflight < WINDOW && out.next < x.nChunks && synchronized(x.lock) { x.got.get(out.next) }) {
+        while (out.inflight < WINDOW && out.next < minOf(x.nChunks, x.sendLimit) && synchronized(x.lock) { x.got.get(out.next) }) {
             val data = readChunk(x, out.next) ?: return
             val p = Payload.fromBytes(data)
             sendingPayloads[p.id] = Pair(x.id, out.ep)
@@ -765,10 +784,9 @@ class MainActivity : Activity() {
             if (neighbors.containsKey(par)) send(par, "ACK|${x.id}|${members.joinToString(",")}")
             x.state = "Confirmed. Waiting for the start time (rest of the audio keeps arriving)"
         } else {
-            x.state = "All ${x.confirmed.size} phone(s) have the first part. Syncing clocks..."
             log("FIRST PART CONFIRMED BY ALL: ${x.confirmed.joinToString { it.substringAfter(':') }}")
-            for (ep in neighbors.keys.toList()) syncLink(ep)
-            handler.postDelayed({ if (!x.finished) doStart(x) }, 1500)
+            beginSync(x, null)
+            handler.postDelayed({ if (!x.finished && x.startId == null) { log("SYNC timed out, starting anyway"); doStart(x) } }, 10_000)
         }
         refreshUi()
     }
@@ -784,6 +802,41 @@ class MainActivity : Activity() {
     // =====================================================================================
     // Scheduled start
     // =====================================================================================
+    /**
+     * Quiet clock sync. Nobody is sending audio now, so ping times are clean. The sender floods SYNC;
+     * every phone measures its clock offset to all its neighbours, then reports SYNCED up the tree.
+     */
+    private fun beginSync(x: Xfer, from: String?) {
+        val sid = x.syncSid ?: UUID.randomUUID().toString().take(6)
+        x.syncSid = sid
+        x.syncKids.clear(); x.syncedFrom.clear()
+        x.syncDone = false; x.syncReported = false
+        for (ep in neighbors.keys.toList()) {
+            if (ep == from) continue
+            x.syncKids.add(ep)
+            send(ep, "SYNC|${x.id}|$sid")
+        }
+        for (ep in neighbors.keys.toList()) syncLink(ep, true)
+        if (from == null) x.state = "All ${x.confirmed.size} phone(s) have the first part. Syncing clocks on quiet links..."
+        handler.postDelayed({ x.syncDone = true; checkSynced(x) }, 1500)
+    }
+
+    private fun handleSync(from: String, p: List<String>) {
+        val x = xfers[p[1]] ?: return
+        if (x.syncSid == p[2]) return
+        x.syncSid = p[2]
+        beginSync(x, from)
+    }
+
+    private fun checkSynced(x: Xfer) {
+        if (!x.syncDone || x.syncReported || x.syncSid == null) return
+        if (!x.syncedFrom.containsAll(x.syncKids)) return
+        x.syncReported = true
+        val par = x.parent
+        if (par != null) { if (neighbors.containsKey(par)) send(par, "SYNCED|${x.id}|${x.syncSid}") }
+        else if (!x.finished && x.startId == null) doStart(x)
+    }
+
     private fun doStart(x: Xfer) {
         val sid = UUID.randomUUID().toString().take(6)
         val t = nowMs() + startDelayMs
@@ -791,6 +844,10 @@ class MainActivity : Activity() {
         log("START: playing in ${startDelayMs / 1000} s")
         floodStart(x, sid, t, null)
         schedulePlay(x, t)
+        // streaming stays paused until 5 s after playback has started, then the rest of the audio flows
+        handler.postDelayed({
+            if (!x.finished) { x.sendLimit = Int.MAX_VALUE; log("RESUME streaming the rest of the audio"); pumpAll(x) }
+        }, (t - nowMs()) + 5000)
     }
 
     private fun floodStart(x: Xfer, sid: String, tLocal: Long, except: String?) {
@@ -871,6 +928,9 @@ class MainActivity : Activity() {
         mp.start()
         x.state = "Playing"
         log("PLAY started $late ms after the planned time")
+        handler.postDelayed({
+            try { if (!x.finished) log("CHECK 2 s in: player position ${mp.currentPosition} ms, expected about ${nowMs() - x.playAt} ms") } catch (_: Exception) {}
+        }, 2000)
     }
 
     // =====================================================================================
