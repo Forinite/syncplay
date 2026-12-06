@@ -2,10 +2,14 @@ package com.example.syncplay
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.location.LocationManager
+import android.net.wifi.WifiManager
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.MediaDataSource
@@ -18,9 +22,11 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -97,6 +103,8 @@ class MainActivity : Activity() {
 
     // ---------- UI ----------
     private lateinit var nameEdit: EditText
+    private lateinit var btOnlyBox: CheckBox
+    private var btOnly = true
     private lateinit var statusView: TextView
     private lateinit var linksView: TextView
     private lateinit var xferView: TextView
@@ -222,6 +230,11 @@ class MainActivity : Activity() {
         nameEdit = EditText(this).apply { setText(saved); hint = "Your name"; setSingleLine() }
         root.addView(tv("Your name", 12f))
         root.addView(nameEdit)
+        btOnlyBox = CheckBox(this).apply {
+            text = "Bluetooth-only search and connect (no Wi-Fi network needed)"
+            isChecked = prefs.getBoolean("btOnly", true)
+        }
+        root.addView(btOnlyBox)
 
         startBtn = btn("Start session") { if (running) stopSession() else requestPermsThenStart() }
         searchBtn = btn("Search for devices") { startSearch() }
@@ -255,6 +268,7 @@ class MainActivity : Activity() {
         val x = current
         startBtn.text = if (running) "Stop session" else "Start session"
         nameEdit.isEnabled = !running
+        btOnlyBox.isEnabled = !running
         searchBtn.isEnabled = running && !searching
         searchBtn.text = if (searching) "Searching..." else "Search for devices"
         sendBtn.isEnabled = running && neighbors.isNotEmpty() && (x == null || x.finished)
@@ -338,9 +352,36 @@ class MainActivity : Activity() {
         else Toast.makeText(this, "Permissions are needed to find nearby phones", Toast.LENGTH_LONG).show()
     }
 
-    private fun startSession() {
-        myName = clean(nameEdit.text.toString())
-        getSharedPreferences("syncplay", Context.MODE_PRIVATE).edit().putString("name", myName).apply()
+    private fun btOn(): Boolean = try {
+        (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter?.isEnabled == true
+    } catch (_: Exception) { false }
+
+    private fun locOn(): Boolean = try {
+        if (Build.VERSION.SDK_INT >= 28) (getSystemService(Context.LOCATION_SERVICE) as LocationManager).isLocationEnabled else true
+    } catch (_: Exception) { true }
+
+    private fun wifiOn(): Boolean = try {
+        (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
+    } catch (_: Exception) { false }
+
+    private fun startSession(skipCheck: Boolean = false) {
+        val bt = btOn(); val loc = locOn()
+        if (!skipCheck && (!bt || !loc)) {
+            val need = listOfNotNull(if (!bt) "Bluetooth" else null, if (!loc) "Location" else null).joinToString(" and ")
+            AlertDialog.Builder(this)
+                .setTitle("Turn on $need")
+                .setMessage("Searching over Bluetooth only works when $need ${if (!bt && !loc) "are" else "is"} switched on. Android requires Location to be on for Bluetooth scanning, even though the app does not use your position.")
+                .setPositiveButton("Open settings") { _, _ ->
+                    startActivity(Intent(if (!bt) Settings.ACTION_BLUETOOTH_SETTINGS else Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                }
+                .setNegativeButton("Start anyway") { _, _ -> startSession(true) }
+                .show()
+            return
+        }
+        btOnly = btOnlyBox.isChecked
+        myName = clean(nameEdit.text.toString()).take(12)
+        getSharedPreferences("syncplay", Context.MODE_PRIVATE).edit().putString("name", myName).putBoolean("btOnly", btOnly).apply()
+        log("Radios: bluetooth ${if (bt) "ON" else "OFF"}, location ${if (loc) "ON" else "OFF"}, wifi ${if (wifiOn()) "ON" else "OFF"}. Search mode: ${if (btOnly) "Bluetooth only" else "all radios (Bluetooth + Wi-Fi)"}")
         running = true
         groupId = myId
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -378,10 +419,10 @@ class MainActivity : Activity() {
         if (!running || searching) return
         searching = true
         log("SEARCH start (group $groupId). Both phones must be searching at the same time.")
-        val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+        val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).setLowPower(btOnly).build()
         client.startAdvertising(advName(), serviceId, connectionCallback, adv)
             .addOnFailureListener { log("advertising FAILED: ${describe(it)}") }
-        val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+        val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).setLowPower(btOnly).build()
         client.startDiscovery(serviceId, discoveryCallback, disc)
             .addOnFailureListener { log("discovery FAILED: ${describe(it)}") }
         handler.postDelayed(searchTimeout, searchSeconds * 1000L)

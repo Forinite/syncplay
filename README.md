@@ -15,6 +15,14 @@ Keep app/debug.keystore in the repo so new builds install over old ones.
 4. Watch progress. When everyone has confirmed, the clocks are re-synced and the start is set 10 s ahead.
    "Stop / cancel playback" stops it on all phones.
 
+## Bluetooth-only search (v0.4)
+The tick box "Bluetooth-only search and connect" (on by default) tells Nearby to advertise and scan with
+Bluetooth only, so phones find each other and connect with no shared Wi-Fi network. Bluetooth AND Location
+must be switched on (Android needs Location for Bluetooth scanning; the app does not use your position).
+The app checks this when you press Start session. Untick the box to let Nearby also use Wi-Fi to search.
+The audio itself may still be moved over a faster direct link that Nearby sets up between the two phones
+after connecting (this needs no router).
+
 ## How it works (v0.3: paused streaming + quiet sync)
 1. Links: Nearby Connections (P2P_CLUSTER), group ids, no loops, so the group is a tree.
 2. First part: the sender streams only the first part of the file: 10% or 1 MB (whichever is smaller),
