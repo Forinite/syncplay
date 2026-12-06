@@ -15,6 +15,21 @@ Keep app/debug.keystore in the repo so new builds install over old ones.
 4. Watch progress. When everyone has confirmed, the clocks are re-synced and the start is set 10 s ahead.
    "Stop / cancel playback" stops it on all phones.
 
+## Video (v0.6)
+"Play a video (its sound goes to everyone)": the video plays only on this phone. Its sound track is copied out
+without re-encoding and sent to the others with the same steps as an audio file, and the video starts at the same
+moment. Works when the video's sound is MP3 or AAC (most phone/web videos). Other sound formats (AC3, Opus, ...)
+must be sent from the PC app, which converts them. If the other phones stay silent on an AAC video, tell me: AAC is
+sent as a raw ADTS stream so it can start before it is fully received.
+"Start this phone earlier by (ms)" tunes this phone: if it is heard late (video start is often slower than
+audio), enter a positive number such as 60.
+
+## PC link (v0.5)
+The tick box "Also link to PCs on the same Wi-Fi network" lets the phone link to the PC app (see the
+syncplay-pc folder). PCs cannot use Nearby, so this link goes over the local network (no internet needed,
+a hotspot works). The screen shows "PC link: ip:port" if you ever need to type it into the PC app.
+Phone to phone is still Bluetooth only.
+
 ## Bluetooth-only search (v0.4)
 The tick box "Bluetooth-only search and connect" (on by default) tells Nearby to advertise and scan with
 Bluetooth only, so phones find each other and connect with no shared Wi-Fi network. Bluetooth AND Location

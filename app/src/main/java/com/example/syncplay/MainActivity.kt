@@ -13,6 +13,8 @@ import android.net.wifi.WifiManager
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.MediaDataSource
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -23,6 +25,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.text.InputType
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -104,6 +109,12 @@ class MainActivity : Activity() {
     // ---------- UI ----------
     private lateinit var nameEdit: EditText
     private lateinit var btOnlyBox: CheckBox
+    private lateinit var lanBox: CheckBox
+    private var lanOn = true
+    private var lan: LanLink? = null
+    private var lanAddr = ""
+    private val lanConns = HashMap<String, LanLink.Conn>()
+    private val lanDialing = HashMap<String, Long>()
     private var btOnly = true
     private lateinit var statusView: TextView
     private lateinit var linksView: TextView
@@ -112,6 +123,10 @@ class MainActivity : Activity() {
     private lateinit var startBtn: Button
     private lateinit var searchBtn: Button
     private lateinit var sendBtn: Button
+    private lateinit var videoBtn: Button
+    private lateinit var offsetEdit: EditText
+    private lateinit var videoView: SurfaceView
+    private var videoHolder: SurfaceHolder? = null
     private lateinit var forceBtn: Button
     private lateinit var stopBtn: Button
     private val logLines = ArrayList<String>()
@@ -151,6 +166,7 @@ class MainActivity : Activity() {
         var ackSent = false
         var startId: String? = null
         var startPending = false
+        var videoUri: Uri? = null              // sender only: the video to show on this phone
         var sendLimit = Int.MAX_VALUE          // sender: only packets below this index may be sent (pause after the first part)
         var syncSid: String? = null
         var syncDone = false                   // my own clock measurements are finished
@@ -235,13 +251,35 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("btOnly", true)
         }
         root.addView(btOnlyBox)
+        lanBox = CheckBox(this).apply {
+            text = "Also link to PCs on the same Wi-Fi network"
+            isChecked = prefs.getBoolean("lanOn", true)
+        }
+        root.addView(lanBox)
 
         startBtn = btn("Start session") { if (running) stopSession() else requestPermsThenStart() }
         searchBtn = btn("Search for devices") { startSearch() }
         sendBtn = btn("Pick audio and send to everyone") { pickAudio() }
+        videoBtn = btn("Play a video (its sound goes to everyone)") { pickVideo() }
         forceBtn = btn("Start without waiting for the rest") { forceStart() }
         stopBtn = btn("Stop / cancel playback") { stopCurrentEverywhere() }
-        for (b in listOf(startBtn, searchBtn, sendBtn, forceBtn, stopBtn)) root.addView(b)
+        for (b in listOf(startBtn, searchBtn, sendBtn, videoBtn, forceBtn, stopBtn)) root.addView(b)
+        videoView = SurfaceView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(1))
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) { videoHolder = h }
+                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
+                override fun surfaceDestroyed(h: SurfaceHolder) { videoHolder = null }
+            })
+        }
+        root.addView(videoView)
+        offsetEdit = EditText(this).apply {
+            hint = "0"; setSingleLine()
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+            setText(prefs.getLong("offset", 0L).toString())
+        }
+        root.addView(tv("Start this phone earlier by (ms). Raise it if this phone is heard late.", 12f))
+        root.addView(offsetEdit)
 
         statusView = tv("Not running", 14f, true)
         linksView = tv("", 13f)
@@ -269,15 +307,17 @@ class MainActivity : Activity() {
         startBtn.text = if (running) "Stop session" else "Start session"
         nameEdit.isEnabled = !running
         btOnlyBox.isEnabled = !running
+        lanBox.isEnabled = !running
         searchBtn.isEnabled = running && !searching
         searchBtn.text = if (searching) "Searching..." else "Search for devices"
         sendBtn.isEnabled = running && neighbors.isNotEmpty() && (x == null || x.finished)
+        videoBtn.isEnabled = sendBtn.isEnabled
         forceBtn.visibility = if (x != null && x.parent == null && x.have && !x.ackSent && !x.finished) View.VISIBLE else View.GONE
         stopBtn.isEnabled = x != null && !x.finished
 
         if (running) {
             val n = neighbors.size
-            statusView.text = "$n link${if (n == 1) "" else "s"}  ·  ${if (searching) "Searching" else "Idle"}  ·  group $groupId"
+            statusView.text = "$n link${if (n == 1) "" else "s"}  ·  ${if (searching) "Searching" else "Idle"}  ·  group $groupId" + (if (lan != null) "\nPC link: $lanAddr" else "")
         } else statusView.text = "Not running"
 
         linksView.text = if (neighbors.isEmpty()) "None yet. Press Start session, then Search on both phones."
@@ -379,8 +419,9 @@ class MainActivity : Activity() {
             return
         }
         btOnly = btOnlyBox.isChecked
+        lanOn = lanBox.isChecked
         myName = clean(nameEdit.text.toString()).take(12)
-        getSharedPreferences("syncplay", Context.MODE_PRIVATE).edit().putString("name", myName).putBoolean("btOnly", btOnly).apply()
+        getSharedPreferences("syncplay", Context.MODE_PRIVATE).edit().putString("name", myName).putBoolean("btOnly", btOnly).putBoolean("lanOn", lanOn).apply()
         log("Radios: bluetooth ${if (bt) "ON" else "OFF"}, location ${if (loc) "ON" else "OFF"}, wifi ${if (wifiOn()) "ON" else "OFF"}. Search mode: ${if (btOnly) "Bluetooth only" else "all radios (Bluetooth + Wi-Fi)"}")
         running = true
         groupId = myId
@@ -390,6 +431,12 @@ class MainActivity : Activity() {
         log("SESSION start: \"$myName\"/$myId, group $groupId")
         handler.postDelayed(tick, 3000)
         handler.post(uiTick)
+        if (lanOn) try {
+            val l = LanLink(this, { arrayOf(myId, groupId, myName) }, lanListener)
+            l.start(); lan = l
+            lanAddr = "${l.localIp()}:${l.port}"
+            log("PC link listening on $lanAddr")
+        } catch (e: Exception) { log("PC link could not start: ${e.message}") }
         startSearch()
     }
 
@@ -400,6 +447,9 @@ class MainActivity : Activity() {
         handler.removeCallbacks(tick)
         handler.removeCallbacks(uiTick)
         client.stopAllEndpoints()
+        lan?.stop(); lan = null
+        lanConns.values.toList().forEach { it.close() }
+        lanConns.clear(); lanDialing.clear()
         neighbors.clear(); idOf.clear(); pending.clear(); pendingSince.clear()
         groupAtConnect.clear(); loopLinks.clear(); offsetMs.clear(); rttMs.clear(); bursts.clear()
         sendingPayloads.clear(); orphans.clear()
@@ -547,7 +597,7 @@ class MainActivity : Activity() {
         if (theirGroup == mine) {
             loopLinks.add(from)
             log("LOOP: ${lab(from)} was already in my group. Closing that link.")
-            if (myId > (idOf[from] ?: "")) client.disconnectFromEndpoint(from)
+            if (myId > (idOf[from] ?: "")) disconnectEp(from)
         } else if (theirGroup < groupId) setGroup(theirGroup, "merged with ${lab(from)}", from)
     }
 
@@ -555,7 +605,61 @@ class MainActivity : Activity() {
     // Packets
     // =====================================================================================
 
-    private fun send(ep: String, s: String) { client.sendPayload(ep, Payload.fromBytes(s.toByteArray())) }
+    private fun send(ep: String, s: String) {
+        if (ep.startsWith("lan:")) lanConns[ep]?.send(s.toByteArray())
+        else client.sendPayload(ep, Payload.fromBytes(s.toByteArray()))
+    }
+
+    private fun disconnectEp(ep: String) {
+        if (ep.startsWith("lan:")) lanConns[ep]?.close() else client.disconnectFromEndpoint(ep)
+    }
+
+    // ---------- links to PCs over the local network ----------
+    private val lanListener = object : LanLink.Listener {
+        override fun onIdentity(c: LanLink.Conn, id: String, group: String, name: String, kind: String) { runOnUiThread { lanPeerUp(c, id, group, name, kind) } }
+        override fun onFrame(c: LanLink.Conn, data: ByteArray, arrivalNanos: Long) { runOnUiThread { lanFrame(c, data, arrivalNanos) } }
+        override fun onDown(c: LanLink.Conn) {
+            runOnUiThread {
+                val ep = c.ep ?: return@runOnUiThread
+                if (lanConns[ep] === c) { lanConns.remove(ep); connectionCallback.onDisconnected(ep) }
+            }
+        }
+        override fun onBeacon(id: String, group: String, name: String, host: String, port: Int, kind: String) { runOnUiThread { lanBeacon(id, group, name, host, port, kind) } }
+    }
+
+    private fun lanPeerUp(c: LanLink.Conn, id: String, group: String, name: String, kind: String) {
+        if (!running || kind != "pc" || id == myId || group == groupId || neighbors.size >= maxLinks || idOf.containsValue(id)) {
+            log("PC link from $name rejected (not a PC, same group, duplicate or full)")
+            c.close(); return
+        }
+        val ep = "lan:$id"
+        c.ep = ep
+        lanConns[ep] = c
+        idOf[ep] = id
+        groupAtConnect[ep] = groupId
+        neighbors[ep] = clean(name)
+        log("LINKED (network) with PC ${lab(ep)} (${neighbors.size} link(s))")
+        send(ep, "HELLO|$groupId")
+        syncLink(ep)
+        refreshUi()
+    }
+
+    private fun lanFrame(c: LanLink.Conn, data: ByteArray, arrivalNanos: Long) {
+        val ep = c.ep ?: return
+        if (!neighbors.containsKey(ep)) return
+        if (data.isNotEmpty() && data[0] == 0.toByte()) handleChunk(ep, data) else dispatch(ep, String(data), arrivalNanos)
+    }
+
+    private fun lanBeacon(id: String, group: String, name: String, host: String, port: Int, kind: String) {
+        if (!running || lan == null || kind != "pc" || id == myId || group == groupId) return
+        if (neighbors.size >= maxLinks || idOf.containsValue(id) || !(myId < id)) return      // the lower id connects
+        if (nowMs() - (lanDialing[id] ?: -100000L) < 10000) return
+        lanDialing[id] = nowMs()
+        log("found PC $name/$id on the network: connecting")
+        Thread {
+            try { lan?.connect(host, port) } catch (e: Exception) { runOnUiThread { log("cannot reach PC $name: ${e.message}") } }
+        }.start()
+    }
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
@@ -641,6 +745,99 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
         if (requestCode == 7 && resultCode == RESULT_OK && uri != null) originate(uri)
+        if (requestCode == 8 && resultCode == RESULT_OK && uri != null) originateVideo(uri)
+    }
+
+    private fun pickVideo() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "video/*" }
+        startActivityForResult(i, 8)
+    }
+
+    private fun adtsHeader(frameLen: Int, aot: Int, freq: Int, ch: Int): ByteArray {
+        val h = ByteArray(7)
+        h[0] = 0xFF.toByte(); h[1] = 0xF1.toByte()
+        h[2] = ((((aot - 1) and 3) shl 6) or (freq shl 2) or (ch shr 2)).toByte()
+        h[3] = (((ch and 3) shl 6) or (frameLen shr 11)).toByte()
+        h[4] = ((frameLen shr 3) and 0xFF).toByte()
+        h[5] = (((frameLen and 7) shl 5) or 0x1F).toByte()
+        h[6] = 0xFC.toByte()
+        return h
+    }
+
+    /**
+     * Video: the sound is copied out of the video WITHOUT re-encoding (MP3 as is, AAC wrapped in ADTS so it can
+     * be streamed). The video itself is only played on this phone. Other sound formats need the PC app.
+     */
+    private fun originateVideo(uri: Uri) {
+        Toast.makeText(this, "Taking the sound out of the video...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val id = UUID.randomUUID().toString().take(8)
+            val dest = File(cacheDir, "f_$id")
+            var name = "video"
+            var err: String? = null
+            var sha = ""
+            var dur = 0L
+            var ext = "mp3"
+            try {
+                contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) { val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = c.getString(i) }
+                }
+                val ex = MediaExtractor()
+                ex.setDataSource(this, uri, null)
+                var track = -1
+                var fmt: MediaFormat? = null
+                for (i in 0 until ex.trackCount) {
+                    val f = ex.getTrackFormat(i)
+                    if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) { track = i; fmt = f; break }
+                }
+                val mime = fmt?.getString(MediaFormat.KEY_MIME) ?: ""
+                var aot = 2; var freq = 0; var ch = 2
+                when {
+                    track < 0 -> err = "This video has no sound track"
+                    mime == "audio/mpeg" -> ext = "mp3"
+                    mime == "audio/mp4a-latm" -> {
+                        ext = "aac"
+                        val bb = fmt!!.getByteBuffer("csd-0")
+                        if (bb == null || bb.remaining() < 2) err = "Cannot read the sound settings of this video"
+                        else {
+                            val csd = ByteArray(bb.remaining()).also { bb.duplicate().get(it) }
+                            aot = (csd[0].toInt() shr 3) and 0x1F
+                            freq = ((csd[0].toInt() and 7) shl 1) or ((csd[1].toInt() shr 7) and 1)
+                            ch = (csd[1].toInt() shr 3) and 0xF
+                            if (aot !in 1..4 || freq > 12) err = "This video uses a sound type (HE-AAC) that a phone cannot send. Use the PC app for it."
+                        }
+                    }
+                    else -> err = "This video's sound format ($mime) cannot be taken out on a phone. Send the video from the PC app instead."
+                }
+                if (err == null) {
+                    ex.selectTrack(track)
+                    val buf = java.nio.ByteBuffer.allocate(1 shl 20)
+                    dest.outputStream().buffered().use { out ->
+                        while (true) {
+                            buf.clear()
+                            val n = ex.readSampleData(buf, 0)
+                            if (n < 0) break
+                            if (ext == "aac") out.write(adtsHeader(n + 7, aot, freq, ch))
+                            out.write(buf.array(), 0, n)
+                            ex.advance()
+                        }
+                    }
+                }
+                ex.release()
+                if (err == null) {
+                    val md = MessageDigest.getInstance("SHA-256")
+                    dest.inputStream().use { i -> val b = ByteArray(65536); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n) } }
+                    sha = md.digest().joinToString("") { "%02x".format(it) }
+                    if (dest.length() > maxFileBytes) err = "The sound is too big (limit ${maxFileBytes / 1024 / 1024} MB)"
+                    else MediaPlayer().apply { setDataSource(dest.path); prepare(); dur = duration.toLong(); release() }
+                }
+            } catch (e: Exception) { err = "Cannot use this video: ${e.message}" }
+            runOnUiThread {
+                if (err != null) { dest.delete(); Toast.makeText(this, err, Toast.LENGTH_LONG).show(); log(err!!); refreshUi(); return@runOnUiThread }
+                val base = clean(name.substringBeforeLast('.')) + "." + ext
+                beginOrigin(Xfer(id, base, dest.length(), sha, myId, myName, null, prefixFor(dest.length(), dur)).also { it.file = dest; it.videoUri = uri })
+            }
+        }.start()
     }
 
     // 10% of the file or 1 MB, whichever is smaller (but at least one packet)
@@ -729,10 +926,16 @@ class MainActivity : Activity() {
         if (x.cancelled) return
         while (out.inflight < WINDOW && out.next < minOf(x.nChunks, x.sendLimit) && synchronized(x.lock) { x.got.get(out.next) }) {
             val data = readChunk(x, out.next) ?: return
-            val p = Payload.fromBytes(data)
-            sendingPayloads[p.id] = Pair(x.id, out.ep)
-            out.inflight++; out.next++; out.sentBytes += data.size - 13; out.lastAct = nowMs()
-            client.sendPayload(out.ep, p)
+            if (out.ep.startsWith("lan:")) {
+                val conn = lanConns[out.ep] ?: return
+                out.inflight++; out.next++; out.sentBytes += data.size - 13; out.lastAct = nowMs()
+                conn.send(data) { runOnUiThread { out.inflight = maxOf(0, out.inflight - 1); out.lastAct = nowMs(); pump(x, out) } }
+            } else {
+                val p = Payload.fromBytes(data)
+                sendingPayloads[p.id] = Pair(x.id, out.ep)
+                out.inflight++; out.next++; out.sentBytes += data.size - 13; out.lastAct = nowMs()
+                client.sendPayload(out.ep, p)
+            }
         }
     }
 
@@ -907,7 +1110,7 @@ class MainActivity : Activity() {
     /** Reads the growing file. Waits when playback catches up with the data that has arrived. */
     private class StreamSource(val x: Xfer) : MediaDataSource() {
         private val raf = RandomAccessFile(x.file, "r")
-        override fun getSize(): Long = x.size
+        override fun getSize(): Long = if (x.name.endsWith(".aac")) -1 else x.size    // ADTS: a known size makes Android read the whole file first
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
             if (position >= x.size) return -1
             val deadline = SystemClock.elapsedRealtime() + 30_000
@@ -929,6 +1132,7 @@ class MainActivity : Activity() {
     private fun preparePlayer(x: Xfer) {
         if (x.player != null || x.preparing) return
         x.preparing = true
+        if (x.videoUri != null) { prepareVideo(x); return }
         Thread {
             try {
                 val src = StreamSource(x)
@@ -944,7 +1148,42 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun schedulePlay(x: Xfer, t: Long) {
+    /** The sending phone plays the real video (with its own sound) from the original file. */
+    private fun prepareVideo(x: Xfer) {
+        Thread {
+            try {
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                    setOnErrorListener { _, what, extra -> runOnUiThread { log("video error $what/$extra") }; true }
+                    setDataSource(this@MainActivity, x.videoUri!!)
+                    prepare()
+                }
+                runOnUiThread {
+                    x.preparing = false
+                    if (x.finished || x.closed) { mp.release(); return@runOnUiThread }
+                    x.player = mp
+                    showVideo(mp)
+                    log("video player ready")
+                }
+            } catch (e: Exception) { runOnUiThread { x.preparing = false; log("cannot prepare video: ${e.message}") } }
+        }.start()
+    }
+
+    private fun showVideo(mp: MediaPlayer) {
+        val w = mp.videoWidth; val h = mp.videoHeight
+        if (w <= 0 || h <= 0) return
+        videoView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            ((resources.displayMetrics.widthPixels - dp(32)).toLong() * h / w).toInt())
+        videoHolder?.let { try { mp.setDisplay(it) } catch (_: Exception) {} }
+    }
+
+    private fun hideVideo() { videoView.layoutParams = LinearLayout.LayoutParams(dp(1), dp(1)) }
+
+    private fun schedulePlay(x: Xfer, tIn: Long) {
+        val off = offsetEdit.text.toString().trim().toLongOrNull() ?: 0L
+        getSharedPreferences("syncplay", Context.MODE_PRIVATE).edit().putLong("offset", off).apply()
+        val t = tIn - off                                  // this phone's own tuning; what is passed on to others is unchanged
         x.playAt = t
         x.startPending = false
         x.state = "Scheduled"
@@ -965,7 +1204,7 @@ class MainActivity : Activity() {
         while (SystemClock.elapsedRealtimeNanos() < targetNs) { /* spin the last few ms */ }
         val late = nowMs() - x.playAt
         if (late > 50 && mp.duration > 0 && late < mp.duration) mp.seekTo(late.toInt())      // joined late: skip into the song
-        mp.setOnCompletionListener { x.state = "Finished"; x.finished = true; log("finished"); refreshUi() }
+        mp.setOnCompletionListener { x.state = "Finished"; x.finished = true; log("finished"); if (x.videoUri != null) hideVideo(); refreshUi() }
         mp.start()
         x.state = "Playing"
         log("PLAY started $late ms after the planned time")
@@ -995,6 +1234,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopLocal(x: Xfer, why: String) {
+        if (x.videoUri != null) hideVideo()
         x.fire?.let { handler.removeCallbacks(it) }
         x.cancelled = true
         x.closed = true
