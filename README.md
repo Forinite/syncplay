@@ -12,11 +12,11 @@ hearing an echo at around 10–20 ms.
 - Keep the app installed on all phones. It keeps running with the screen off (it shows a notification).
 
 ## Use
-1. Host phone: open SyncPlay → **Host: play music from this phone**.
-2. Other phones: open SyncPlay → tap the host's name under "Join a host" (or type the address shown on the host).
-3. Host: **Pick audio / video file** (MP3, M4A/AAC, FLAC, OGG, Opus, WAV, or the sound of a video), then Play / Pause / Stop / drag to seek.
+1. Host phone: open SyncPlay → **Host a session**.
+2. Other phones: open SyncPlay → tap the host's name under **Join a host** (or type the address shown on the host).
+3. Host: **Pick file** (MP3, M4A/AAC, FLAC, OGG, Opus, WAV, or the sound of a video), then Play / Pause / Stop / drag to seek.
    Phones that join while music is playing start straight away, in sync.
-4. Optional fine-tuning: on the host press **Test beeps**. Stand between two phones: one clean click = in sync,
+4. Optional fine-tuning: on the host press **Test beeps**, then open **Speaker delay** on the phone to adjust. Stand between two phones: one clean click = in sync,
    a double click = one phone is late. On the late phone press **+1 / +10** (or **-** on the early one) until you hear
    one click. The setting is saved per phone. Phones playing through Bluetooth speakers or headphones usually need
    +100 to +250 ms, because Android does not always report Bluetooth delay.
@@ -49,7 +49,7 @@ phone's own decoder adds its own delay. v2 replaces all of that:
 - `Player.kt`: the synchronized AudioTrack playout engine.
 - `PcmSource.kt`: file decoder (MediaExtractor + MediaCodec) and the test-beep generator.
 - `Host.kt` / `Client.kt`: the two roles. `Net.kt`: addresses and discovery beacons.
-- `SyncService.kt`: foreground service, wake lock, Wi-Fi locks. `Engine.kt`: session state and log. `MainActivity.kt`: screen.
+- `SyncService.kt`: foreground service, wake lock, Wi-Fi locks. `Engine.kt`: session state and log. `MainActivity.kt`: the screens. `Ui.kt`: colours and view building blocks.
 
 ## Known limits
 - Streaming apps (Spotify, YouTube…) cannot be played through it; it plays files on the host phone.

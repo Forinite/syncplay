@@ -43,7 +43,7 @@ class Host(private val ctx: Context, val name: String) {
     val local = Player("this phone", LocalClock)
     private var server: ServerSocket? = null
     private val timeServer = TimeServer()
-    private val beacon = BeaconSender(name)
+    private val beacon = BeaconSender(name) { playing }
 
     inner class Conn(private val sock: Socket) {
         val ip: String = sock.inetAddress.hostAddress ?: "?"

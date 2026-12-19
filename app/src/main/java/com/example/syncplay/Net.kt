@@ -41,7 +41,7 @@ object Net {
 }
 
 /** Host side: says "I am a SyncPlay host" on the local network once a second. */
-class BeaconSender(private val name: String) {
+class BeaconSender(private val name: String, private val playing: () -> Boolean) {
     @Volatile private var running = false
 
     fun start() {
@@ -49,7 +49,7 @@ class BeaconSender(private val name: String) {
         Thread({
             val sock = try { DatagramSocket().apply { broadcast = true } } catch (_: Exception) { return@Thread }
             while (running) {
-                val msg = "${Proto.BEACON_MAGIC}\t$name\t${Proto.TCP_PORT}".toByteArray(Charsets.UTF_8)
+                val msg = "${Proto.BEACON_MAGIC}\t$name\t${Proto.TCP_PORT}\t${if (playing()) 1 else 0}".toByteArray(Charsets.UTF_8)
                 for (t in Net.broadcastTargets()) {
                     try { sock.send(DatagramPacket(msg, msg.size, InetAddress.getByName(t), Proto.BEACON_PORT)) } catch (_: Exception) {}
                 }
@@ -64,7 +64,8 @@ class BeaconSender(private val name: String) {
 
 /** Join screen: lists hosts heard on the local network. */
 class BeaconListener(private val ctx: Context) {
-    class Found(val ip: String, val name: String, @Volatile var lastSeen: Long)
+    /** [playing] is null when the host runs an older version that does not say. */
+    class Found(val ip: String, val name: String, @Volatile var lastSeen: Long, @Volatile var playing: Boolean?)
 
     private val found = ConcurrentHashMap<String, Found>()
     @Volatile private var running = false
@@ -93,7 +94,8 @@ class BeaconListener(private val ctx: Context) {
                     val ip = pk.address.hostAddress ?: continue
                     if (p.size >= 3 && p[0] == Proto.BEACON_MAGIC && ip !in mine) {
                         val now = System.nanoTime()
-                        found[ip]?.let { it.lastSeen = now } ?: run { found[ip] = Found(ip, p[1], now) }
+                        val playing = p.getOrNull(3)?.let { it == "1" }
+                        found[ip]?.let { it.lastSeen = now; it.playing = playing } ?: run { found[ip] = Found(ip, p[1], now, playing) }
                     }
                 } catch (_: SocketTimeoutException) {
                 } catch (_: Exception) { if (!running) break }
