@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.syncplay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.1"
     }
 
     // Always sign with the same key (app/debug.keystore) so new builds install
@@ -32,5 +32,9 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+// Built APKs are named echo-<version>-<buildType>.apk (e.g. echo-2.1-debug.apk)
+// instead of app-debug.apk, so downloaded builds are easy to tell apart.
+base.archivesName.set("echo-${android.defaultConfig.versionName}")
 
 // No libraries needed: everything uses the Android framework.

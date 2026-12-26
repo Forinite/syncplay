@@ -30,7 +30,7 @@ class SyncService : Service() {
         nm.createNotificationChannel(NotificationChannel("session", "Playback session", NotificationManager.IMPORTANCE_LOW))
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, "session")
-            .setContentTitle("SyncPlay")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentIntent(pi)

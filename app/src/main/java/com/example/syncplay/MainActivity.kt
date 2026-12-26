@@ -124,7 +124,7 @@ class MainActivity : Activity() {
     private fun mainBar() = ui.row().apply {
         setPadding(dp(20), 0, dp(8), 0)
         addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_logo) }, LinearLayout.LayoutParams(dp(32), dp(32)))
-        addView(ui.text("SyncPlay", 20f, 700), ui.share(10))
+        addView(ui.text(getString(R.string.app_name), 20f, 700), ui.share(10))
         addView(ui.iconButton(R.drawable.ic_share, "Share log", C.mute, ui.shape(C.surface, 20), 40, 48) { shareLog() })
     }
 
@@ -209,7 +209,7 @@ class MainActivity : Activity() {
         c.addView(ui.row().apply { addView(ui.text("Join a host", 17f, 700), ui.share()); addView(searchBadge.view) }, ui.top(22))
         hostsBox = ui.column()
         c.addView(hostsBox, ui.top(4))
-        searchingCard = emptyCard(R.drawable.ic_search, "Looking for hosts", "On the other phone, open SyncPlay and tap Host a session.")
+        searchingCard = emptyCard(R.drawable.ic_search, "Looking for hosts", "On the other phone, open echo and tap Host a session.")
         c.addView(searchingCard, ui.top(8))
 
         c.addView(ui.text("Not listed? Type the address shown on the host", 13f, 400, C.mute), ui.top(18))
@@ -342,7 +342,7 @@ class MainActivity : Activity() {
         c.addView(localRow.view, ui.top(12))
         phonesBox = ui.column()
         c.addView(phonesBox)
-        noPhones = emptyCard(null, "No phones joined yet", "On each phone, open SyncPlay on the same Wi-Fi or this hotspot, then tap this phone.")
+        noPhones = emptyCard(null, "No phones joined yet", "On each phone, open echo on the same Wi-Fi or this hotspot, then tap this phone.")
         c.addView(noPhones, ui.top(8))
         addFooter(c, "End session")
         return page(mainBar(), c)
@@ -365,7 +365,7 @@ class MainActivity : Activity() {
         clientAddress = ui.text("", 13f, 400, C.mute)
         clientBadge = ui.Badge()
         c.addView(sessionCard(R.drawable.ic_link, clientTitle, clientAddress, clientBadge))
-        clientHint = emptyCard(R.drawable.ic_search, "Can't reach the host yet", "Check that both phones are on the same Wi-Fi or the host's hotspot, and that the host is still hosting. SyncPlay keeps trying.")
+        clientHint = emptyCard(R.drawable.ic_search, "Can't reach the host yet", "Check that both phones are on the same Wi-Fi or the host's hotspot, and that the host is still hosting. echo keeps trying.")
         c.addView(clientHint, ui.top(16))
         clientPlayer = player(false)
         c.addView(clientPlayer.card, ui.top(16))

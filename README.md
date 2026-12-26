@@ -23,7 +23,7 @@ hearing an echo at around 10–20 ms.
 
 ## Build
 Open the folder in Android Studio and press Run, or push to GitHub: `.github/workflows/build.yml` builds the APK
-(Actions → latest run → Artifacts → `SyncPlay-debug`). `app/debug.keystore` stays in the repo so new builds install
+(Actions → latest run → Artifacts → `echo-debug`, which holds `echo-<version>-debug.apk`). `app/debug.keystore` stays in the repo so new builds install
 over old ones. No libraries are used besides the Android framework.
 
 ## How it works (and what changed from v0.6)
